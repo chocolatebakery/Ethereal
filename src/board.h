@@ -25,17 +25,19 @@ extern const char *PieceLabel[COLOUR_NB];
 struct Board {
     uint8_t squares[SQUARE_NB];
     uint64_t pieces[8], colours[3];
-    uint64_t hash, pkhash, kingAttackers, threats;
+    uint64_t hash, kingAttackers, threats;
     uint64_t castleRooks, castleMasks[SQUARE_NB];
     int turn, epSquare, halfMoveCounter, fullMoveCounter;
-    int psqtmat, numMoves, chess960;
+    int numMoves, chess960;
     uint64_t history[8192];
     Thread *thread;
 };
 
 struct Undo {
-    uint64_t hash, pkhash, kingAttackers, threats, castleRooks;
-    int epSquare, halfMoveCounter, psqtmat, capturePiece;
+    uint64_t hash, kingAttackers, threats, castleRooks;
+    uint64_t blast;          // Every square emptied by a capture
+    uint8_t blastPieces[12]; // Pieces from those squares, in LSB order
+    int epSquare, halfMoveCounter;
 };
 
 void squareToString(int sq, char *str);
@@ -43,6 +45,8 @@ void boardFromFEN(Board *board, const char *fen, int chess960);
 void boardToFEN(Board *board, char *fen);
 void printBoard(Board *board);
 int boardHasNonPawnMaterial(Board *board, int turn);
+int boardKingExploded(Board *board, int colour);
+int boardKingsTouch(Board *board);
 int boardIsDrawn(Board *board, int height);
 int boardDrawnByFiftyMoveRule(Board *board);
 int boardDrawnByRepetition(Board *board, int height);

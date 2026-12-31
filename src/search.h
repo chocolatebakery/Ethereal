@@ -71,9 +71,12 @@ static const int LateMovePruningDepth = 8;
 static const int SEEPruningDepth = 10;
 static const int SEEQuietMargin = -64;
 static const int SEENoisyMargin = -20;
+
+/// Ratios between pieces are from Atomic-Stockfish. Compared to the original game,
+/// Pawns are worth more, as they are both the cheapest captures and also immune
 static const int SEEPieceValues[] = {
-     103,  422,  437,  694,
-    1313,    0,    0,    0,
+     150,  351,  369,  540,
+     931,    0,    0,    0,
 };
 
 static const int QSSeeMargin = 123;

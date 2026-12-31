@@ -132,22 +132,26 @@ void get_refutation_moves(Thread *thread, uint16_t *killer1, uint16_t *killer2, 
 
 int get_capture_history(Thread *thread, uint16_t move) {
 
-    // Inflate Queen Promotions beyond the range of reductions
-    return  64000 * (MovePromoPiece(move) == QUEEN)
+    // Inflate Queen Promotions beyond the range of reductions, except
+    // when capturing, since that explodes the Pawn without promoting it
+    return  64000 * (MovePromoPiece(move) == QUEEN && !moveIsCapture(&thread->board, move))
          + *underlying_capture_history(thread, move);
 }
 
 void get_capture_histories(Thread *thread, uint16_t *moves, int *scores, int start, int length) {
 
     // Grab histories for all of the capture moves. Since this is used for sorting,
-    // we include an MVV-LVA factor to improve sorting. Additionally, we add 64k to
-    // the history score to ensure it is >= 0 to differentiate good from bad later on
+    // we include the outcome of the explosion, in place of the usual MVV-LVA. We add
+    // 64k to the score to ensure it is >= 0 to differentiate good from bad later on
 
-    static const int MVVAugment[] = { 0, 2400, 2400, 4800, 9600 };
+    for (int i = start; i < start + length; i++) {
 
-    for (int i = start; i < start + length; i++)
+        const int gain = !moveIsCapture(&thread->board, moves[i]) ? 0
+                       : 6 * moveCaptureGain(&thread->board, moves[i]);
+
         scores[i] = 64000 + get_capture_history(thread, moves[i])
-                  + MVVAugment[history_captured_piece(thread, moves[i])];
+                  + MAX(-40000, MIN(40000, gain));
+    }
 }
 
 void update_capture_histories(Thread *thread, uint16_t best, uint16_t *moves, int length, int depth) {

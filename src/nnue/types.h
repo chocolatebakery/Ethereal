@@ -20,44 +20,80 @@
 
 #pragma once
 
-#include <stdlib.h>
+#include <immintrin.h>
+#include <stdint.h>
 
 #include "../types.h"
 
-#if defined(USE_AVX2)
-    #include "archs/avx2.h"
-#elif defined(USE_AVX)
-    #include "archs/avx.h"
-#elif defined(USE_SSSE3)
-    #include "archs/ssse3.h"
+/// Networks are the quantised.bin files saved by Bullet for (768 -> N)x2 -> 1 with
+/// SCReLU activations, without any headers. The value of N comes from the file size.
+///
+///     int16_t in_weights [768][N];  Quantised by QA
+///     int16_t in_biases  [N];       Quantised by QA
+///     int16_t out_weights[2][N];    Quantised by QB. Side to move, then opponent
+///     int16_t out_bias;             Quantised by QA * QB
+///
+/// Followed by "bullet" repeated until the size is a multiple of 64 bytes
+
+#define NNUE_INPUTS     768
+#define NNUE_MAX_HIDDEN 1024
+
+#define NNUE_QA    255
+#define NNUE_QB    64
+#define NNUE_SCALE 400
+
+#if defined(__AVX2__)
+
+    #define vepi16 __m256i
+    #define vepi32 __m256i
+
+    #define vepi16_cnt   16
+    #define vepi16_add   _mm256_add_epi16
+    #define vepi16_sub   _mm256_sub_epi16
+    #define vepi16_min   _mm256_min_epi16
+    #define vepi16_max   _mm256_max_epi16
+    #define vepi16_set1  _mm256_set1_epi16
+    #define vepi16_mullo _mm256_mullo_epi16
+    #define vepi16_madd  _mm256_madd_epi16
+    #define vepi32_add   _mm256_add_epi32
+    #define vepi32_zero  _mm256_setzero_si256
+
+#else
+
+    #define vepi16 __m128i
+    #define vepi32 __m128i
+
+    #define vepi16_cnt   8
+    #define vepi16_add   _mm_add_epi16
+    #define vepi16_sub   _mm_sub_epi16
+    #define vepi16_min   _mm_min_epi16
+    #define vepi16_max   _mm_max_epi16
+    #define vepi16_set1  _mm_set1_epi16
+    #define vepi16_mullo _mm_mullo_epi16
+    #define vepi16_madd  _mm_madd_epi16
+    #define vepi32_add   _mm_add_epi32
+    #define vepi32_zero  _mm_setzero_si128
+
 #endif
 
-#define INSIZE  20480
-#define KPSIZE  768
-#define L1SIZE  1536
-#define L2SIZE  8
-#define L3SIZE  32
-#define OUTSIZE 1
+// Networks must have a multiple of NNUE_CHUNK neurons
+#define NNUE_CHUNK 128
+#define NUM_REGS   (NNUE_CHUNK / vepi16_cnt)
 
-#define NUM_REGS 16
+// A capture removes itself, its victim, and up to eight neighbours
+#define NNUE_MAX_DELTAS 12
 
 typedef struct NNUEDelta {
     int piece, from, to;
 } NNUEDelta;
 
 typedef struct NNUEAccumulator {
-    int changes, accurate[COLOUR_NB];
-    NNUEDelta deltas[3];
-    ALIGN64 int16_t values[COLOUR_NB][KPSIZE];
+    int changes, accurate;
+    NNUEDelta deltas[NNUE_MAX_DELTAS];
+    ALIGN64 int16_t values[COLOUR_NB][NNUE_MAX_HIDDEN];
 } NNUEAccumulator;
 
-typedef struct NNUEAccumulatorTableEntry {
-    NNUEAccumulator accumulator;
-    uint64_t occupancy[COLOUR_NB][COLOUR_NB][PIECE_NB-1];
-} NNUEAccumulatorTableEntry;
-
 typedef struct NNUEEvaluator {
-    NNUEAccumulator stack[MAX_PLY + 4];         // Each ply of search
-    NNUEAccumulator *current;                   // Pointer of the current stack location
-    NNUEAccumulatorTableEntry table[SQUARE_NB]; // Finny table with Accumulators for each square
+    NNUEAccumulator stack[MAX_PLY + 4]; // Each ply of search
+    NNUEAccumulator *current;           // Pointer of the current stack location
 } NNUEEvaluator;

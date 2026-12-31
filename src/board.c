@@ -26,7 +26,6 @@
 #include "attacks.h"
 #include "bitboards.h"
 #include "board.h"
-#include "evaluate.h"
 #include "masks.h"
 #include "move.h"
 #include "movegen.h"
@@ -54,7 +53,7 @@ static void setSquare(Board *board, int colour, int piece, int sq) {
 
     // Generate a piece on the given square. This serves as an aid
     // to setting up the board from a FEN. We make sure update any
-    // related hash values, as well as the PSQT + material values
+    // related hash values
 
     assert(0 <= colour && colour < COLOUR_NB);
     assert(0 <= piece && piece < PIECE_NB);
@@ -64,10 +63,7 @@ static void setSquare(Board *board, int colour, int piece, int sq) {
     setBit(&board->colours[colour], sq);
     setBit(&board->pieces[piece], sq);
 
-    board->psqtmat += PSQT[board->squares[sq]][sq];
     board->hash ^= ZobristKeys[board->squares[sq]][sq];
-    if (piece == PAWN || piece == KING)
-        board->pkhash ^= ZobristKeys[board->squares[sq]][sq];
 }
 
 static int stringToSquare(char *str) {
@@ -157,13 +153,16 @@ void boardFromFEN(Board *board, const char *fen, int chess960) {
     while (rooks) board->hash ^= ZobristCastleKeys[poplsb(&rooks)];
 
     // En passant square
-    board->epSquare = stringToSquare(strtok_r(NULL, " ", &strPos));
+    token = strtok_r(NULL, " ", &strPos);
+    board->epSquare = token == NULL ? -1 : stringToSquare(token);
     if (board->epSquare != -1)
         board->hash ^= ZobristEnpassKeys[fileOf(board->epSquare)];
 
-    // Half & Full Move Counters
-    board->halfMoveCounter = atoi(strtok_r(NULL, " ", &strPos));
-    board->fullMoveCounter = atoi(strtok_r(NULL, " ", &strPos));
+    // Half & Full Move Counters, which are often missing from EPD books
+    token = strtok_r(NULL, " ", &strPos);
+    board->halfMoveCounter = token == NULL ? 0 : atoi(token);
+    token = strtok_r(NULL, " ", &strPos);
+    board->fullMoveCounter = token == NULL ? 1 : atoi(token);
 
     // Move count: ignore and use zero, as we count since root
     board->numMoves = 0;
@@ -287,6 +286,20 @@ int boardHasNonPawnMaterial(Board *board, int turn) {
     return (friendly & (kings | pawns)) != friendly;
 }
 
+int boardKingExploded(Board *board, int colour) {
+    return !(board->pieces[KING] & board->colours[colour]);
+}
+
+int boardKingsTouch(Board *board) {
+
+    // Neither King may ever be captured while the two are adjacent, since
+    // the explosion would claim both. All checks are therefore void
+
+    const uint64_t white = board->pieces[KING] & board->colours[WHITE];
+    const uint64_t black = board->pieces[KING] & board->colours[BLACK];
+    return white && black && (kingAttacks(getlsb(white)) & black);
+}
+
 int boardIsDrawn(Board *board, int height) {
 
     // Drawn if any of the three possible cases
@@ -297,10 +310,10 @@ int boardIsDrawn(Board *board, int height) {
 
 int boardDrawnByFiftyMoveRule(Board *board) {
 
-    // Fifty move rule triggered. BUG: We do not account for the case
-    // when the fifty move rule occurs as checkmate is delivered, which
-    // should not be considered a drawn position, but a checkmated one.
-    return board->halfMoveCounter > 99;
+    // Fifty move rule triggered, unless checkmate came first. An exploded
+    // King also takes priority, but captures always reset the counter
+    return board->halfMoveCounter > 99
+        && (!board->kingAttackers || legalMoveCount(board));
 }
 
 int boardDrawnByRepetition(Board *board, int height) {
@@ -324,33 +337,62 @@ int boardDrawnByRepetition(Board *board, int height) {
     return 0;
 }
 
+static int cannotWin(Board *board, int colour) {
+
+    // Same rules as Lichess and python-chess, for one side only
+
+    const uint64_t kings   = board->pieces[KING];
+    const uint64_t bishops = board->pieces[BISHOP];
+    const uint64_t knights = board->pieces[KNIGHT];
+    const uint64_t us      = board->colours[ colour] & ~kings;
+    const uint64_t them    = board->colours[!colour] & ~kings;
+
+    // A bare King cannot win, as it is unable to capture
+    if (!us) return 1;
+
+    // The enemy's own pieces might explode next to their King, unless there
+    // are only Bishops, which are never able to capture each other
+    if (them) {
+
+        const uint64_t white = bishops & board->colours[WHITE];
+        const uint64_t black = bishops & board->colours[BLACK];
+
+        if ((us | them) != bishops) return 0;
+        if (!(white & BLACK_SQUARES)) return !(black & WHITE_SQUARES);
+        if (!(white & WHITE_SQUARES)) return !(black & BLACK_SQUARES);
+        return 0;
+    }
+
+    // Against a bare King we must deliver a real checkmate
+    if (board->pieces[QUEEN] | board->pieces[PAWN]) return 0;
+    return onlyOne(us) || (us == knights && popcount(knights) <= 2);
+}
+
 int boardDrawnByInsufficientMaterial(Board *board) {
 
-    // Check for KvK, KvN, KvB, and KvNN.
+    // Quickly rule out the vast majority of positions
+    if (board->pieces[PAWN] | board->pieces[QUEEN])
+        if (several(board->colours[WHITE]) && several(board->colours[BLACK]))
+            return 0;
 
-    return !(board->pieces[PAWN] | board->pieces[ROOK] | board->pieces[QUEEN])
-        && (!several(board->colours[WHITE]) || !several(board->colours[BLACK]))
-        && (    !several(board->pieces[KNIGHT] | board->pieces[BISHOP])
-            || (!board->pieces[BISHOP] && popcount(board->pieces[KNIGHT]) <= 2));
+    return cannotWin(board, WHITE) && cannotWin(board, BLACK);
 }
 
 uint64_t perft(Board *board, int depth) {
 
     Undo undo[1];
-    int size = 0;
     uint64_t found = 0ull;
     uint16_t moves[MAX_MOVES];
 
     if (depth == 0) return 1ull;
 
-    // Call genAllNoisyMoves() & genAllNoisyMoves()
-    size += genAllNoisyMoves(board, moves);
-    size += genAllQuietMoves(board, moves + size);
+    // Exploded positions are leaves, and have no moves
+    int size = genAllPerftMoves(board, moves);
+    if (depth == 1) return size;
 
-    // Recurse on all valid moves
-    for(size -= 1; size >= 0; size--) {
+    for (size -= 1; size >= 0; size--) {
         applyMove(board, moves[size], undo);
-        if (moveWasLegal(board)) found += perft(board, depth-1);
+        found += perft(board, depth-1);
         revertMove(board, moves[size], undo);
     }
 

@@ -24,13 +24,12 @@
 #include "bitboards.h"
 #include "board.h"
 #include "cmdline.h"
+#include "datagen.h"
 #include "move.h"
-#include "pgn.h"
 #include "search.h"
 #include "thread.h"
 #include "timeman.h"
 #include "transposition.h"
-#include "tuner.h"
 #include "uci.h"
 
 #include "nnue/nnue.h"
@@ -55,7 +54,7 @@ static void runBenchmark(int argc, char **argv) {
     double time;
     uint64_t totalNodes = 0ull;
 
-    int depth     = argc > 2 ? atoi(argv[2]) : 13;
+    int depth     = argc > 2 ? atoi(argv[2]) : 11;
     int nthreads  = argc > 3 ? atoi(argv[3]) :  1;
     int megabytes = argc > 4 ? atoi(argv[4]) : 16;
 
@@ -147,12 +146,12 @@ void handleCommandLine(int argc, char **argv) {
 
     // Output all the wonderful things we can do from the Command Line
     if (argc > 1 && strEquals(argv[1], "--help")) {
-        printf("\nbench     [depth=13] [threads=1] [hash=16] [NNUE=None]");
+        printf("\nbench     [depth=11] [threads=1] [hash=16] [NNUE=None]");
         printf("\n          Run searches on a set of positions to compute a hash\n");
         printf("\nevalbook  [input-file] [depth=12] [threads=1] [hash=2]");
         printf("\n          Evaluate all positions in a FEN file using various options\n");
-        printf("\nnndata    [input-file] [output-file]");
-        printf("\n          Build an nndata from a stripped pgn file\n");
+        printf("\natomic_datagen [option value]...");
+        printf("\n          Generate training data for Bullet. Use without options for help\n");
         exit(EXIT_SUCCESS);
     }
 
@@ -168,15 +167,7 @@ void handleCommandLine(int argc, char **argv) {
         exit(EXIT_SUCCESS);
     }
 
-    // Convert a PGN file to an nndata file
-    if (argc > 3 && strEquals(argv[1], "nndata")) {
-        process_pgn(argv[2], argv[3]);
-        exit(EXIT_SUCCESS);
-    }
-
-    // Tuner is being run from the command line
-    #ifdef TUNE
-        runTuner();
-        exit(EXIT_SUCCESS);
-    #endif
+    // Generate training data, either directly or as a helper of another process
+    if (argc > 1 && (strEquals(argv[1], "atomic_datagen") || strEquals(argv[1], "atomic_datagen_worker")))
+        exit(runDatagen(argc - 1, argv + 1));
 }

@@ -24,7 +24,6 @@
 #include "attacks.h"
 #include "bitboards.h"
 #include "board.h"
-#include "evaluate.h"
 #include "masks.h"
 #include "move.h"
 #include "movegen.h"
@@ -36,6 +35,57 @@
 
 #include "nnue/accumulator.h"
 #include "nnue/types.h"
+
+static void explode(Board *board, uint16_t move, Undo *undo) {
+
+    // Captures remove the capturing piece, the captured piece, and everything
+    // but the Pawns next to the destination. No piece arrives on that square
+
+    const int from = MoveFrom(move), to = MoveTo(move);
+    const uint64_t occupied = board->colours[WHITE] | board->colours[BLACK];
+    const int captured = MoveType(move) == ENPASS_MOVE ? to - 8 + (board->turn << 4) : to;
+    int count = 0;
+
+    uint64_t blast = (kingAttacks(to) & occupied & ~board->pieces[PAWN])
+                   | (1ull << from) | (1ull << captured);
+
+    undo->blast = blast;
+    board->halfMoveCounter = 0;
+    board->hash ^= ZobristTurnKey;
+
+    nnue_push(board);
+
+    while (blast) {
+
+        const int sq    = poplsb(&blast);
+        const int piece = board->squares[sq];
+
+        undo->blastPieces[count++] = piece;
+
+        board->squares[sq] = EMPTY;
+        board->pieces[pieceType(piece)]    ^= 1ull << sq;
+        board->colours[pieceColour(piece)] ^= 1ull << sq;
+        board->castleRooks &= board->castleMasks[sq];
+        board->hash        ^= ZobristKeys[piece][sq];
+
+        nnue_remove_piece(board, piece, sq);
+    }
+}
+
+static void unexplode(Board *board, Undo *undo) {
+
+    uint64_t blast = undo->blast;
+
+    for (int i = 0; blast; i++) {
+
+        const int sq    = poplsb(&blast);
+        const int piece = undo->blastPieces[i];
+
+        board->squares[sq] = piece;
+        board->pieces[pieceType(piece)]    ^= 1ull << sq;
+        board->colours[pieceColour(piece)] ^= 1ull << sq;
+    }
+}
 
 static void updateCastleZobrist(Board *board, uint64_t oldRooks, uint64_t newRooks) {
     uint64_t diff = oldRooks ^ newRooks;
@@ -110,20 +160,19 @@ void applyLegal(Thread *thread, Board *board, uint16_t move) {
 
 void applyMove(Board *board, uint16_t move, Undo *undo) {
 
-    static void (*table[4])(Board*, uint16_t, Undo*) = {
+    static void (*table[4])(Board*, uint16_t) = {
         applyNormalMove, applyCastleMove,
-        applyEnpassMove, applyPromotionMove
+        NULL, applyPromotionMove
     };
 
     // Save information which is hard to recompute
     undo->hash            = board->hash;
-    undo->pkhash          = board->pkhash;
     undo->kingAttackers   = board->kingAttackers;
     undo->threats         = board->threats;
     undo->castleRooks     = board->castleRooks;
     undo->epSquare        = board->epSquare;
     undo->halfMoveCounter = board->halfMoveCounter;
-    undo->psqtmat         = board->psqtmat;
+    undo->blast           = 0ull;
 
     // Store hash history for repetition checking
     board->history[board->numMoves++] = board->hash;
@@ -133,8 +182,13 @@ void applyMove(Board *board, uint16_t move, Undo *undo) {
     if (board->epSquare != -1)
         board->hash ^= ZobristEnpassKeys[fileOf(board->epSquare)];
 
-    // Run the correct move application function
-    table[MoveType(move) >> 12](board, move, undo);
+    // Every type of capture explodes, otherwise run the matching function
+    if (moveIsCapture(board, move))
+        explode(board, move, undo);
+    else
+        table[MoveType(move) >> 12](board, move);
+
+    updateCastleZobrist(board, undo->castleRooks, board->castleRooks);
 
     // No function updated epsquare so we reset
     if (board->epSquare == undo->epSquare)
@@ -150,19 +204,15 @@ void applyMove(Board *board, uint16_t move, Undo *undo) {
     board->threats = allAttackedSquares(board, !board->turn);
 }
 
-void applyNormalMove(Board *board, uint16_t move, Undo *undo) {
+void applyNormalMove(Board *board, uint16_t move) {
 
     const int from = MoveFrom(move);
     const int to = MoveTo(move);
 
     const int fromPiece = board->squares[from];
-    const int toPiece = board->squares[to];
-
     const int fromType = pieceType(fromPiece);
-    const int toType = pieceType(toPiece);
-    const int toColour = pieceColour(toPiece);
 
-    if (fromType == PAWN || toPiece != EMPTY)
+    if (fromType == PAWN)
         board->halfMoveCounter = 0;
     else
         board->halfMoveCounter += 1;
@@ -170,32 +220,14 @@ void applyNormalMove(Board *board, uint16_t move, Undo *undo) {
     board->pieces[fromType]     ^= (1ull << from) ^ (1ull << to);
     board->colours[board->turn] ^= (1ull << from) ^ (1ull << to);
 
-    board->pieces[toType]    ^= (1ull << to);
-    board->colours[toColour] ^= (1ull << to);
-
     board->squares[from] = EMPTY;
     board->squares[to]   = fromPiece;
-    undo->capturePiece   = toPiece;
 
     board->castleRooks &= board->castleMasks[from];
-    board->castleRooks &= board->castleMasks[to];
-    updateCastleZobrist(board, undo->castleRooks, board->castleRooks);
-
-    board->psqtmat += PSQT[fromPiece][to]
-                   -  PSQT[fromPiece][from]
-                   -  PSQT[toPiece][to];
 
     board->hash    ^= ZobristKeys[fromPiece][from]
                    ^  ZobristKeys[fromPiece][to]
-                   ^  ZobristKeys[toPiece][to]
                    ^  ZobristTurnKey;
-
-    if (fromType == PAWN || fromType == KING)
-        board->pkhash ^= ZobristKeys[fromPiece][from]
-                      ^  ZobristKeys[fromPiece][to];
-
-    if (toType == PAWN)
-        board->pkhash ^= ZobristKeys[toPiece][to];
 
     if (fromType == PAWN && (to ^ from) == 16) {
 
@@ -211,10 +243,9 @@ void applyNormalMove(Board *board, uint16_t move, Undo *undo) {
 
     nnue_push(board);
     nnue_move_piece(board, fromPiece, from, to);
-    nnue_remove_piece(board, toPiece, to);
 }
 
-void applyCastleMove(Board *board, uint16_t move, Undo *undo) {
+void applyCastleMove(Board *board, uint16_t move) {
 
     const int from = MoveFrom(move);
     const int rFrom = MoveTo(move);
@@ -240,12 +271,6 @@ void applyCastleMove(Board *board, uint16_t move, Undo *undo) {
     board->squares[rTo]   = rFromPiece;
 
     board->castleRooks &= board->castleMasks[from];
-    updateCastleZobrist(board, undo->castleRooks, board->castleRooks);
-
-    board->psqtmat += PSQT[fromPiece][to]
-                   -  PSQT[fromPiece][from]
-                   +  PSQT[rFromPiece][rTo]
-                   -  PSQT[rFromPiece][rFrom];
 
     board->hash    ^= ZobristKeys[fromPiece][from]
                    ^  ZobristKeys[fromPiece][to]
@@ -253,73 +278,21 @@ void applyCastleMove(Board *board, uint16_t move, Undo *undo) {
                    ^  ZobristKeys[rFromPiece][rTo]
                    ^  ZobristTurnKey;
 
-    board->pkhash  ^= ZobristKeys[fromPiece][from]
-                   ^  ZobristKeys[fromPiece][to];
-
     assert(pieceType(fromPiece) == KING);
-
-    undo->capturePiece = EMPTY;
 
     nnue_push(board);
     if (from != to) nnue_move_piece(board, fromPiece, from, to);
     if (rFrom != rTo) nnue_move_piece(board, rFromPiece, rFrom, rTo);
 }
 
-void applyEnpassMove(Board *board, uint16_t move, Undo *undo) {
-
-    const int from = MoveFrom(move);
-    const int to = MoveTo(move);
-    const int ep = to - 8 + (board->turn << 4);
-
-    const int fromPiece = makePiece(PAWN, board->turn);
-    const int enpassPiece = makePiece(PAWN, !board->turn);
-
-    board->halfMoveCounter = 0;
-
-    board->pieces[PAWN]         ^= (1ull << from) ^ (1ull << to);
-    board->colours[board->turn] ^= (1ull << from) ^ (1ull << to);
-
-    board->pieces[PAWN]          ^= (1ull << ep);
-    board->colours[!board->turn] ^= (1ull << ep);
-
-    board->squares[from] = EMPTY;
-    board->squares[to]   = fromPiece;
-    board->squares[ep]   = EMPTY;
-    undo->capturePiece   = enpassPiece;
-
-    board->psqtmat += PSQT[fromPiece][to]
-                   -  PSQT[fromPiece][from]
-                   -  PSQT[enpassPiece][ep];
-
-    board->hash    ^= ZobristKeys[fromPiece][from]
-                   ^  ZobristKeys[fromPiece][to]
-                   ^  ZobristKeys[enpassPiece][ep]
-                   ^  ZobristTurnKey;
-
-    board->pkhash  ^= ZobristKeys[fromPiece][from]
-                   ^  ZobristKeys[fromPiece][to]
-                   ^  ZobristKeys[enpassPiece][ep];
-
-    assert(pieceType(fromPiece) == PAWN);
-    assert(pieceType(enpassPiece) == PAWN);
-
-    nnue_push(board);
-    nnue_move_piece(board, fromPiece, from, to);
-    nnue_remove_piece(board, enpassPiece, ep);
-}
-
-void applyPromotionMove(Board *board, uint16_t move, Undo *undo) {
+void applyPromotionMove(Board *board, uint16_t move) {
 
     const int from = MoveFrom(move);
     const int to = MoveTo(move);
 
     const int fromPiece = board->squares[from];
-    const int toPiece = board->squares[to];
-    const int promoPiece = makePiece(MovePromoPiece(move), board->turn);
-
-    const int toType = pieceType(toPiece);
-    const int toColour = pieceColour(toPiece);
     const int promotype = MovePromoPiece(move);
+    const int promoPiece = makePiece(promotype, board->turn);
 
     board->halfMoveCounter = 0;
 
@@ -327,34 +300,17 @@ void applyPromotionMove(Board *board, uint16_t move, Undo *undo) {
     board->pieces[promotype]    ^= (1ull << to);
     board->colours[board->turn] ^= (1ull << from) ^ (1ull << to);
 
-    board->pieces[toType]    ^= (1ull << to);
-    board->colours[toColour] ^= (1ull << to);
-
     board->squares[from] = EMPTY;
     board->squares[to]   = promoPiece;
-    undo->capturePiece   = toPiece;
-
-    board->castleRooks &= board->castleMasks[to];
-    updateCastleZobrist(board, undo->castleRooks, board->castleRooks);
-
-    board->psqtmat += PSQT[promoPiece][to]
-                   -  PSQT[fromPiece][from]
-                   -  PSQT[toPiece][to];
 
     board->hash    ^= ZobristKeys[fromPiece][from]
                    ^  ZobristKeys[promoPiece][to]
-                   ^  ZobristKeys[toPiece][to]
                    ^  ZobristTurnKey;
 
-    board->pkhash  ^= ZobristKeys[fromPiece][from];
-
     assert(pieceType(fromPiece) == PAWN);
-    assert(pieceType(toPiece) != PAWN);
-    assert(pieceType(toPiece) != KING);
 
     nnue_push(board);
     nnue_remove_piece(board, fromPiece, from);
-    nnue_remove_piece(board, toPiece, to);
     nnue_add_piece(board, promoPiece, to);
 }
 
@@ -397,13 +353,11 @@ void revertMove(Board *board, uint16_t move, Undo *undo) {
 
     // Revert information which is hard to recompute
     board->hash            = undo->hash;
-    board->pkhash          = undo->pkhash;
     board->kingAttackers   = undo->kingAttackers;
     board->threats         = undo->threats;
     board->castleRooks     = undo->castleRooks;
     board->epSquare        = undo->epSquare;
     board->halfMoveCounter = undo->halfMoveCounter;
-    board->psqtmat         = undo->psqtmat;
 
     // Swap turns and update the history index
     board->turn = !board->turn;
@@ -413,20 +367,19 @@ void revertMove(Board *board, uint16_t move, Undo *undo) {
     // Update Accumulator pointer
     nnue_pop(board);
 
-    if (MoveType(move) == NORMAL_MOVE) {
+    // Captures never leave a piece behind to be moved back
+    if (undo->blast)
+        unexplode(board, undo);
+
+    else if (MoveType(move) == NORMAL_MOVE) {
 
         const int fromType = pieceType(board->squares[to]);
-        const int toType = pieceType(undo->capturePiece);
-        const int toColour = pieceColour(undo->capturePiece);
 
         board->pieces[fromType]     ^= (1ull << from) ^ (1ull << to);
         board->colours[board->turn] ^= (1ull << from) ^ (1ull << to);
 
-        board->pieces[toType]    ^= (1ull << to);
-        board->colours[toColour] ^= (1ull << to);
-
         board->squares[from] = board->squares[to];
-        board->squares[to] = undo->capturePiece;
+        board->squares[to] = EMPTY;
     }
 
     else if (MoveType(move) == CASTLE_MOVE) {
@@ -448,38 +401,16 @@ void revertMove(Board *board, uint16_t move, Undo *undo) {
         board->squares[rFrom] = makePiece(ROOK, board->turn);
     }
 
-    else if (MoveType(move) == PROMOTION_MOVE) {
+    else { // (MoveType(move) == PROMOTION_MOVE)
 
-        const int toType = pieceType(undo->capturePiece);
-        const int toColour = pieceColour(undo->capturePiece);
-        const int promotype = MovePromoPiece(move);
+        assert(MoveType(move) == PROMOTION_MOVE);
 
-        board->pieces[PAWN]         ^= (1ull << from);
-        board->pieces[promotype]    ^= (1ull << to);
-        board->colours[board->turn] ^= (1ull << from) ^ (1ull << to);
-
-        board->pieces[toType]    ^= (1ull << to);
-        board->colours[toColour] ^= (1ull << to);
+        board->pieces[PAWN]                 ^= (1ull << from);
+        board->pieces[MovePromoPiece(move)] ^= (1ull << to);
+        board->colours[board->turn]         ^= (1ull << from) ^ (1ull << to);
 
         board->squares[from] = makePiece(PAWN, board->turn);
-        board->squares[to] = undo->capturePiece;
-    }
-
-    else { // (MoveType(move) == ENPASS_MOVE)
-
-        assert(MoveType(move) == ENPASS_MOVE);
-
-        const int ep = to - 8 + (board->turn << 4);
-
-        board->pieces[PAWN]         ^= (1ull << from) ^ (1ull << to);
-        board->colours[board->turn] ^= (1ull << from) ^ (1ull << to);
-
-        board->pieces[PAWN]          ^= (1ull << ep);
-        board->colours[!board->turn] ^= (1ull << ep);
-
-        board->squares[from] = board->squares[to];
         board->squares[to] = EMPTY;
-        board->squares[ep] = undo->capturePiece;
     }
 }
 
@@ -553,35 +484,44 @@ int moveIsTactical(Board *board, uint16_t move) {
         || (move & ENPASS_MOVE & PROMOTION_MOVE);
 }
 
-int moveEstimatedValue(Board *board, uint16_t move) {
+int moveIsCapture(Board *board, uint16_t move) {
 
-    // Start with the value of the piece on the target square
-    int value = SEEPieceValues[pieceType(board->squares[MoveTo(move)])];
+    // Castling is encoded as the King capturing its own Rook
+    return MoveType(move) == ENPASS_MOVE
+        || (MoveType(move) != CASTLE_MOVE && board->squares[MoveTo(move)] != EMPTY);
+}
 
-    // Factor in the new piece's value and remove our promoted pawn
-    if (MoveType(move) == PROMOTION_MOVE)
-        value += SEEPieceValues[MovePromoPiece(move)] - SEEPieceValues[PAWN];
+int moveCaptureGain(Board *board, uint16_t move) {
 
-    // Target square is encoded as empty for enpass moves
-    else if (MoveType(move) == ENPASS_MOVE)
-        value = SEEPieceValues[PAWN];
+    // Exact material swing of a capture, from the perspective of the mover. The
+    // capturing piece is always lost, so there is never a recapture to consider.
+    // As in other Atomic engines, breaking even falls just short of zero
 
-    // We encode Castle moves as KxR, so the initial step is wrong
-    else if (MoveType(move) == CASTLE_MOVE)
-        value = 0;
+    const int from = MoveFrom(move), to = MoveTo(move);
+    const uint64_t us   = board->colours[ board->turn];
+    const uint64_t them = board->colours[!board->turn];
+    const int captured  = MoveType(move) == ENPASS_MOVE ? to - 8 + (board->turn << 4) : to;
 
-    return value;
+    const uint64_t blast = (kingAttacks(to) & (us | them) & ~board->pieces[PAWN])
+                         | (1ull << from) | (1ull << captured);
+
+    if (blast & us   & board->pieces[KING]) return -MATE;
+    if (blast & them & board->pieces[KING]) return  MATE;
+
+    int gain = -1;
+    for (int piece = PAWN; piece <= QUEEN; piece++)
+        gain += SEEPieceValues[piece] * ( popcount(blast & them & board->pieces[piece])
+                                        - popcount(blast & us   & board->pieces[piece]));
+    return gain;
 }
 
 int moveBestCaseValue(Board *board) {
 
-    // Assume the opponent has at least a pawn
+    // An explosion may claim many pieces at once. Assume the worst for our
+    // opponent, by adding a Pawn to every single one of their pieces
     int value = SEEPieceValues[PAWN];
-
-    // Check for a higher value target
-    for (int piece = QUEEN; piece > PAWN; piece--)
-        if (board->pieces[piece] & board->colours[!board->turn])
-          { value = SEEPieceValues[piece]; break; }
+    for (int piece = KNIGHT; piece <= QUEEN; piece++)
+        value += SEEPieceValues[piece] * popcount(board->pieces[piece] & board->colours[!board->turn]);
 
     // Check for a potential pawn promotion
     if (   board->pieces[PAWN]
@@ -611,13 +551,13 @@ int moveIsPseudoLegal(Board *board, uint16_t move) {
     int from   = MoveFrom(move);
     int type   = MoveType(move);
     int ftype  = pieceType(board->squares[from]);
-    int rook, king, rookTo, kingTo;
+    int rook;
 
     uint64_t friendly = board->colours[ board->turn];
     uint64_t enemy    = board->colours[!board->turn];
     uint64_t castles  = friendly & board->castleRooks;
     uint64_t occupied = friendly | enemy;
-    uint64_t attacks, forward, mask;
+    uint64_t attacks, forward;
 
     // Quick check against obvious illegal moves, such as our special move values,
     // moving a piece that is not ours, normal move and enpass moves that have bits
@@ -681,9 +621,9 @@ int moveIsPseudoLegal(Board *board, uint16_t move) {
     // which at this point the only piece left to check is the King
     assert(ftype == KING);
 
-    // Normal moves are legal if the to square is a valid target
+    // Normal moves are legal if the to square is empty, as Kings never capture
     if (type == NORMAL_MOVE)
-        return testBit(kingAttacks(from) & ~friendly, MoveTo(move));
+        return testBit(kingAttacks(from) & ~occupied, MoveTo(move));
 
     // Kings cannot enpass or promote
     if (type != CASTLE_MOVE)
@@ -695,28 +635,9 @@ int moveIsPseudoLegal(Board *board, uint16_t move) {
     // using the same code as from movegen.c
 
     while (castles && !board->kingAttackers) {
-
-        // Figure out which pieces are moving to which squares
-        rook = poplsb(&castles), king = from;
-        rookTo = castleRookTo(king, rook);
-        kingTo = castleKingTo(king, rook);
-
-        // Make sure the move actually matches what we have
-        if (move != MoveMake(king, rook, CASTLE_MOVE)) continue;
-
-        // Castle is illegal if we would go over a piece
-        mask  = bitsBetweenMasks(king, kingTo) | (1ull << kingTo);
-        mask |= bitsBetweenMasks(rook, rookTo) | (1ull << rookTo);
-        mask &= ~((1ull << king) | (1ull << rook));
-        if (occupied & mask) return 0;
-
-        // Castle is illegal if we move through a checking threat
-        mask = bitsBetweenMasks(king, kingTo);
-        while (mask)
-            if (squareIsAttacked(board, board->turn, poplsb(&mask)))
-                return 0;
-
-        return 1; // All requirments are met
+        rook = poplsb(&castles);
+        if (move == MoveMake(from, rook, CASTLE_MOVE))
+            return castleIsPseudoLegal(board, from, rook);
     }
 
     return 0;
@@ -724,12 +645,60 @@ int moveIsPseudoLegal(Board *board, uint16_t move) {
 
 int moveWasLegal(Board *board) {
 
-    // Grab the last player's King's square and verify safety
+    // We may never explode our own King, even together with the enemy's King
+    if (boardKingExploded(board, !board->turn)) return 0;
+
+    // Exploding the enemy King wins on the spot, regardless of any check. Touching
+    // Kings are also safe, since the enemy can only capture ours by losing their own
+    if (boardKingExploded(board, board->turn) || boardKingsTouch(board)) return 1;
+
+    // Otherwise, grab the last player's King's square and verify safety
     int sq = getlsb(board->colours[!board->turn] & board->pieces[KING]);
     assert(board->squares[sq] == makePiece(KING, !board->turn));
     return !squareIsAttacked(board, !board->turn, sq);
 }
 
+uint16_t kingExplosionMove(Board *board) {
+
+    // Find a capture which wins the game right away. We must capture something next
+    // to the enemy King but away from our own. Pins and checks are both irrelevant,
+    // which allows for an answer without making any moves. Ported from Atomic-Stockfish
+
+    const int US = board->turn, THEM = !board->turn;
+    const uint64_t us       = board->colours[US];
+    const uint64_t occupied = board->colours[THEM] | us;
+    const uint64_t safe     = ~kingAttacks(getlsb(us & board->pieces[KING]));
+    const uint64_t ring     = kingAttacks(getlsb(board->colours[THEM] & board->pieces[KING])) & safe;
+
+    const uint64_t pawns   = us &  board->pieces[PAWN  ];
+    const uint64_t knights = us &  board->pieces[KNIGHT];
+    const uint64_t bishops = us & (board->pieces[BISHOP] | board->pieces[QUEEN]);
+    const uint64_t rooks   = us & (board->pieces[ROOK  ] | board->pieces[QUEEN]);
+
+    uint64_t targets = ring & board->colours[THEM];
+
+    while (targets) {
+
+        const int sq = poplsb(&targets);
+
+        uint64_t attackers = pawnAttacks(THEM, sq) & pawns;
+        if (attackers)
+            return MoveMake(getlsb(attackers), sq, testBit(PROMOTION_RANKS, sq) ? QUEEN_PROMO_MOVE : NORMAL_MOVE);
+
+        attackers = knightAttacks(sq) & knights;
+        if (!attackers && bishops) attackers = bishopAttacks(sq, occupied) & bishops;
+        if (!attackers && rooks  ) attackers =   rookAttacks(sq, occupied) & rooks;
+        if (attackers) return MoveMake(getlsb(attackers), sq, NORMAL_MOVE);
+    }
+
+    // Enpass captures explode around an empty square
+    if (board->epSquare != -1 && testBit(ring, board->epSquare)) {
+        const uint64_t attackers = pawnEnpassCaptures(pawns, board->epSquare, US);
+        if (attackers) return MoveMake(getlsb(attackers), board->epSquare, ENPASS_MOVE);
+    }
+
+    return NONE_MOVE;
+}
 
 void printMove(uint16_t move, int chess960) {
     char str[6]; moveToString(move, str, chess960);

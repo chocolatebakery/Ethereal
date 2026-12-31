@@ -71,8 +71,6 @@ void resetThreadPool(Thread *threads) {
 
     for (int i = 0; i < threads->nthreads; i++) {
 
-        memset(&threads[i].pktable, 0, sizeof(PKTable));
-
         memset(&threads[i].killers, 0, sizeof(KillerTable));
         memset(&threads[i].cmtable, 0, sizeof(CounterMoveTable));
 
@@ -101,7 +99,7 @@ void newSearchThreadPool(Thread *threads, Board *board, Limits *limits, TimeMana
         threads[i].board.thread = &threads[i];
 
         memset(threads[i].nodeStates, 0, sizeof(NodeState) * STACK_SIZE);
-        nnue_reset_evaluator(threads[i].nnue);
+        nnue_reset_evaluator(threads[i].nnue, &threads[i].board);
     }
 }
 

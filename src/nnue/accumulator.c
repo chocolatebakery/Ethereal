@@ -19,7 +19,6 @@
 /******************************************************************************/
 
 #include <immintrin.h>
-#include <stdio.h>
 #include <string.h>
 
 #include "accumulator.h"
@@ -31,90 +30,35 @@
 #include "../types.h"
 
 
-static int sq64_to_sq32(int sq) {
-    static const int Mirror[] = { 3, 2, 1, 0, 0, 1, 2, 3 };
-    return ((sq >> 1) & ~0x3) + Mirror[sq & 0x7];
+static int nnue_index(int piece, int colour, int sq) {
+
+    // Matches Chess768 from Bullet. Each perspective sees its own pieces in
+    // the first half, while looking at the board from its own side of it
+
+    const int theirs = pieceColour(piece) != colour;
+    return 384 * theirs + 64 * pieceType(piece) + (colour == WHITE ? sq : sq ^ 56);
 }
 
-static int nnue_index(int piece, int relksq, int colour, int sq) {
+static void apply_features(int16_t *output, const int16_t *input, const int *add, int adds, const int *sub, int subs) {
 
-    const int ptype   = pieceType(piece);
-    const int pcolour = pieceColour(piece);
-    const int relpsq  = relativeSquare(colour, sq);
+    vepi16 registers[NUM_REGS];
 
-    const int mksq = testBit(LEFT_FLANK, relksq) ? (relksq ^ 0x7) : relksq;
-    const int mpsq = testBit(LEFT_FLANK, relksq) ? (relpsq ^ 0x7) : relpsq;
+    for (int offset = 0; offset < NNUE_HIDDEN; offset += NNUE_CHUNK) {
 
-    return 640 * sq64_to_sq32(mksq) + (64 * (5 * (colour == pcolour) + ptype)) + mpsq;
-}
-
-int nnue_can_update(NNUEAccumulator *accum, Board *board, int colour) {
-
-    // Search back through the tree to find an accurate accum
-    while (accum != board->thread->nnue->stack) {
-
-        // A King move prevents the entire tree from being updated
-        if (   accum->changes
-            && accum->deltas[0].piece == makePiece(KING, colour))
-            return FALSE;
-
-        // Step back, since the root can't be accurate
-        accum = accum - 1;
-
-        // We found it, so we can update the entire tree
-        if (accum->accurate[colour])
-            return TRUE;
-    }
-
-    return FALSE;
-}
-
-void nnue_update_accumulator(NNUEAccumulator *accum, Board *board, int colour, int relksq) {
-
-    int add = 0, remove = 0;
-    int add_list[3], remove_list[3];
-    vepi16 *inputs, *outputs, *weights, registers[NUM_REGS];
-
-    // Recurse and update all out of our date parents
-    if (!(accum-1)->accurate[colour])
-        nnue_update_accumulator((accum-1), board, colour, relksq);
-
-    // Determine the features that have changed, by looping through them
-    for (NNUEDelta *x = &accum->deltas[0]; x < &accum->deltas[0] + accum->changes; x++) {
-
-        // HalfKP does not concern with KxK relations
-        if (pieceType(x->piece) == KING)
-            continue;
-
-        // Moving or placing a Piece to a Square
-        if (x->to != SQUARE_NB)
-            add_list[add++] = nnue_index(x->piece, relksq, colour, x->to);
-
-        // Moving or deleting a Piece from a Square
-        if (x->from != SQUARE_NB)
-            remove_list[remove++] = nnue_index(x->piece, relksq, colour, x->from);
-    }
-
-    for (int offset = 0; offset < KPSIZE; offset += NUM_REGS * vepi16_cnt) {
-
-        outputs = (vepi16*) &(accum-0)->values[colour][offset];
-        inputs  = (vepi16*) &(accum-1)->values[colour][offset];
+        const vepi16 *inputs = (const vepi16*) &input[offset];
+        vepi16 *outputs      = (vepi16*) &output[offset];
 
         for (int i = 0; i < NUM_REGS; i++)
             registers[i] = inputs[i];
 
-        for (int i = 0; i < add; i++) {
-
-            weights = (vepi16*) &in_weights[add_list[i] * KPSIZE + offset];
-
+        for (int i = 0; i < adds; i++) {
+            const vepi16 *weights = (const vepi16*) &in_weights[add[i] * NNUE_HIDDEN + offset];
             for (int j = 0; j < NUM_REGS; j++)
                 registers[j] = vepi16_add(registers[j], weights[j]);
         }
 
-        for (int i = 0; i < remove; i++) {
-
-            weights = (vepi16*) &in_weights[remove_list[i] * KPSIZE + offset];
-
+        for (int i = 0; i < subs; i++) {
+            const vepi16 *weights = (const vepi16*) &in_weights[sub[i] * NNUE_HIDDEN + offset];
             for (int j = 0; j < NUM_REGS; j++)
                 registers[j] = vepi16_sub(registers[j], weights[j]);
         }
@@ -122,65 +66,52 @@ void nnue_update_accumulator(NNUEAccumulator *accum, Board *board, int colour, i
         for (int i = 0; i < NUM_REGS; i++)
             outputs[i] = registers[i];
     }
-
-    accum->accurate[colour] = TRUE;
-    return;
 }
 
-void nnue_refresh_accumulator(NNUEEvaluator *nnue, NNUEAccumulator *accum, Board *board, int colour, int relsq) {
+void nnue_reset_evaluator(NNUEEvaluator *nnue, Board *board) {
 
-    vepi16 *outputs, *weights, registers[NUM_REGS];
-    const int ksq = getlsb(board->pieces[KING] & board->colours[colour]);
-    NNUEAccumulatorTableEntry *entry = &nnue->table[ksq];
+    // With an accurate root, updating is possible from everywhere in the tree
+    nnue->current = &nnue->stack[0];
+    nnue_refresh_accumulator(nnue->current, board);
+}
 
-    int set_indexes[32], set_count = 0;
-    int unset_indexes[32], unset_count = 0;
+void nnue_refresh_accumulator(NNUEAccumulator *accum, Board *board) {
 
-    for (int c = WHITE; c <= BLACK; c++) {
+    for (int colour = WHITE; colour <= BLACK; colour++) {
 
-        for (int pt = PAWN; pt <= QUEEN; pt++) {
+        int add[SQUARE_NB], adds = 0;
+        uint64_t pieces = board->colours[WHITE] | board->colours[BLACK];
 
-            uint64_t pieces   = board->pieces[pt] & board->colours[c];
-            uint64_t to_set   = pieces & ~entry->occupancy[colour][c][pt];
-            uint64_t to_unset = entry->occupancy[colour][c][pt] & ~pieces;
-
-            while (to_set)
-                set_indexes[set_count++] = nnue_index(makePiece(pt, c), relsq, colour, poplsb(&to_set));
-
-            while (to_unset)
-                unset_indexes[unset_count++] = nnue_index(makePiece(pt, c), relsq, colour, poplsb(&to_unset));
-
-            entry->occupancy[colour][c][pt] = pieces;
+        while (pieces) {
+            const int sq = poplsb(&pieces);
+            add[adds++] = nnue_index(board->squares[sq], colour, sq);
         }
+
+        apply_features(accum->values[colour], in_biases, add, adds, NULL, 0);
     }
 
-    for (int offset = 0; offset < KPSIZE; offset += NUM_REGS * vepi16_cnt) {
+    accum->changes  = 0;
+    accum->accurate = TRUE;
+}
 
-        outputs = (vepi16*) &entry->accumulator.values[colour][offset];
+void nnue_update_accumulator(NNUEAccumulator *accum) {
 
-        for (int i = 0; i < NUM_REGS; i++)
-            registers[i] = outputs[i];
+    // Recurse and update all of our out of date parents
+    if (!(accum-1)->accurate)
+        nnue_update_accumulator(accum-1);
 
-        for (int i = 0; i < set_count; i++) {
+    for (int colour = WHITE; colour <= BLACK; colour++) {
 
-            weights = (vepi16*) &in_weights[set_indexes[i] * KPSIZE + offset];
+        int add[NNUE_MAX_DELTAS], sub[NNUE_MAX_DELTAS], adds = 0, subs = 0;
 
-            for (int j = 0; j < NUM_REGS; j++)
-                registers[j] = vepi16_add(registers[j], weights[j]);
+        for (int i = 0; i < accum->changes; i++) {
+            const NNUEDelta *x = &accum->deltas[i];
+            if (x->to   != SQUARE_NB) add[adds++] = nnue_index(x->piece, colour, x->to);
+            if (x->from != SQUARE_NB) sub[subs++] = nnue_index(x->piece, colour, x->from);
         }
 
-        for (int i = 0; i < unset_count; i++) {
-
-            weights = (vepi16*) &in_weights[unset_indexes[i] * KPSIZE + offset];
-
-            for (int j = 0; j < NUM_REGS; j++)
-                registers[j] = vepi16_sub(registers[j], weights[j]);
-        }
-
-        for (int i = 0; i < NUM_REGS; i++)
-            outputs[i] = registers[i];
+        apply_features(accum->values[colour], (accum-1)->values[colour], add, adds, sub, subs);
     }
 
-    memcpy(accum->values[colour], entry->accumulator.values[colour], sizeof(int16_t) * KPSIZE);
-    accum->accurate[colour] = TRUE;
+    accum->accurate = TRUE;
 }

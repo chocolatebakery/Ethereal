@@ -23,5 +23,7 @@
 #include "types.h"
 
 int genAllLegalMoves(Board *board, uint16_t *moves);
+int genAllPerftMoves(Board *board, uint16_t *moves);
+int castleIsPseudoLegal(Board *board, int king, int rook);
 int genAllNoisyMoves(Board *board, uint16_t *moves);
 int genAllQuietMoves(Board *board, uint16_t *moves);

@@ -26,14 +26,13 @@
 #include "attacks.h"
 #include "board.h"
 #include "cmdline.h"
-#include "evaluate.h"
+#include "datagen.h"
 #include "history.h"
 #include "masks.h"
 #include "move.h"
 #include "movegen.h"
-#include "network.h"
+#include "nnue/accumulator.h"
 #include "nnue/nnue.h"
-#include "pyrrhic/tbprobe.h"
 #include "search.h"
 #include "thread.h"
 #include "timeman.h"
@@ -42,13 +41,9 @@
 #include "uci.h"
 #include "zobrist.h"
 
-int NORMALIZE_EVAL = 1;
-
 extern int MoveOverhead;          // Defined by time.c
-extern unsigned TB_PROBE_DEPTH;   // Defined by syzygy.c
 extern volatile int ABORT_SIGNAL; // Defined by search.c
 extern volatile int IS_PONDERING; // Defined by search.c
-extern PKNetwork PKNN;            // Defined by network.c
 
 const char *StartPosition = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
 
@@ -64,9 +59,9 @@ int main(int argc, char **argv) {
     int multiPV  = 1;
 
     // Initialize core components of Ethereal
-    initAttacks(); initMasks(); initEval();
+    initAttacks(); initMasks();
     initSearch(); initZobrist(); tt_init(1, 16);
-    initPKNetwork(); nnue_incbin_init();
+    nnue_incbin_init();
 
     // Create the UCI-board and our threads
     threads = createThreadPool(1);
@@ -90,25 +85,24 @@ int main(int argc, char **argv) {
     |       quit |             Exits the engine and any searches by killing the UCI loop |
     |      perft |            Custom command to compute PERFT(N) of the current position |
     |      print |         Custom command to print an ASCII view of the current position |
+    |       eval |        Custom command to print the evaluation of the current position |
+    | atomic_datagen |      Custom command to generate training data. Exits when done     |
     |------------|-----------------------------------------------------------------------|
     */
 
     while (getInput(str)) {
 
         if (strEquals(str, "uci")) {
-            printf("id name Ethereal " ETHEREAL_VERSION "\n");
+            printf("id name Ethereal-Atomic " ETHEREAL_VERSION "\n");
             printf("id author Andrew Grant, Alayan & Laldon\n");
             printf("option name Hash type spin default 16 min 2 max 131072\n");
             printf("option name Threads type spin default 1 min 1 max 2048\n");
             printf("option name EvalFile type string default <empty>\n");
             printf("option name MultiPV type spin default 1 min 1 max 256\n");
             printf("option name MoveOverhead type spin default 300 min 0 max 10000\n");
-            printf("option name SyzygyPath type string default <empty>\n");
-            printf("option name SyzygyProbeDepth type spin default 0 min 0 max 127\n");
             printf("option name Ponder type check default false\n");
-            printf("option name Normalize type check default true\n");
             printf("option name UCI_Chess960 type check default false\n");
-            printf("info string licensed to " LICENSE_OWNER "\n");
+            printf("option name UCI_Variant type combo default atomic var atomic\n");
             printf("uciok\n"), fflush(stdout);
         }
 
@@ -141,9 +135,30 @@ int main(int argc, char **argv) {
 
         else if (strStartsWith(str, "print"))
             printBoard(&board), fflush(stdout);
+
+        else if (strEquals(str, "eval"))
+            uciEval(threads, &board);
+
+        // Exit code matters, since OpenBench needs to know about any failures
+        else if (strStartsWith(str, "atomic_datagen"))
+            return runDatagenCommand(str);
     }
 
     return 0;
+}
+
+void uciEval(Thread *threads, Board *board) {
+
+    // Without a King there is nothing to evaluate
+    if (boardKingExploded(board, WHITE) || boardKingExploded(board, BLACK))
+        printf("info string eval none\n");
+
+    else {
+        nnue_reset_evaluator(threads->nnue, board);
+        printf("info string eval %d\n", nnue_evaluate(threads, board));
+    }
+
+    fflush(stdout);
 }
 
 void uciGo(UCIGoStruct *ucigo, pthread_t *pthread, Thread *threads, Board *board, int multiPV, char *str) {
@@ -211,6 +226,13 @@ void uciGo(UCIGoStruct *ucigo, pthread_t *pthread, Thread *threads, Board *board
     // Cap our MultiPV search based on the suggested or legal moves
     limits->multiPV = MIN(multiPV, limits->limitedByMoves ? idx : size);
 
+    // Nothing to search if the game is already over
+    if (size == 0) {
+        printf("info depth 0 score %s 0\nbestmove 0000\n",
+            board->kingAttackers || boardKingExploded(board, board->turn) ? "mate" : "cp");
+        fflush(stdout); return;
+    }
+
     // Prepare the uciGoStruct for the new pthread
     ucigo->board   = board;
     ucigo->threads = threads;
@@ -228,9 +250,6 @@ void uciSetOption(char *str, Thread **threads, int *multiPV, int *chess960) {
     //  EvalFile            : Network weights for Ethereal's NNUE evaluation
     //  MultiPV             : Number of search lines to report per iteration
     //  MoveOverhead        : Overhead on time allocation to avoid time losses
-    //  SyzygyPath          : Path to Syzygy Tablebases
-    //  SyzygyProbeDepth    : Minimal Depth to probe the highest cardinality Tablebase
-    //  Normalize           : Normalize UCI output to hope that +1.00 is 50% Won, 50% Drawn
     //  UCI_Chess960        : Set when playing FRC, but not required in order to work
 
     if (strStartsWith(str, "setoption name Hash value ")) {
@@ -258,24 +277,6 @@ void uciSetOption(char *str, Thread **threads, int *multiPV, int *chess960) {
     if (strStartsWith(str, "setoption name MoveOverhead value ")) {
         MoveOverhead = atoi(str + strlen("setoption name MoveOverhead value "));
         printf("info string set MoveOverhead to %d\n", MoveOverhead);
-    }
-
-    if (strStartsWith(str, "setoption name SyzygyPath value ")) {
-        char *ptr = str + strlen("setoption name SyzygyPath value ");
-        if (!strStartsWith(ptr, "<empty>")) tb_init(ptr);
-        printf("info string set SyzygyPath to %s\n", ptr);
-    }
-
-    if (strStartsWith(str, "setoption name SyzygyProbeDepth value ")) {
-        TB_PROBE_DEPTH = atoi(str + strlen("setoption name SyzygyProbeDepth value "));
-        printf("info string set SyzygyProbeDepth to %u\n", TB_PROBE_DEPTH);
-    }
-
-    if (strStartsWith(str, "setoption name Normalize value ")) {
-        if (strStartsWith(str, "setoption name Normalize value true"))
-            printf("info string set Normalize to true\n"), NORMALIZE_EVAL = 1;
-        if (strStartsWith(str, "setoption name Normalize value false"))
-            printf("info string set Normalize to false\n"), NORMALIZE_EVAL = 0;
     }
 
     if (strStartsWith(str, "setoption name UCI_Chess960 value ")) {
@@ -317,7 +318,7 @@ void uciPosition(char *str, Board *board, int chess960) {
         moveStr[5] = '\0';
 
         // Generate moves for this position
-        size = genAllLegalMoves(board, moves);
+        size = genAllPerftMoves(board, moves);
 
         // Find and apply the given move
         for (int i = 0; i < size; i++) {
@@ -358,8 +359,7 @@ void uciReport(Thread *threads, PVariation *pv, int alpha, int beta) {
 
     // If the score is MATE or MATED in X, convert to X
     int score = bounded >=  MATE_IN_MAX ?  (MATE - bounded + 1) / 2
-              : bounded <= -MATE_IN_MAX ? -(bounded + MATE)     / 2
-              : NORMALIZE_EVAL ? 100 * bounded / 186 : bounded;
+              : bounded <= -MATE_IN_MAX ? -(bounded + MATE)     / 2 : bounded;
 
     // Two possible score types, mate and cp = centipawns
     char *type  = abs(bounded) >= MATE_IN_MAX ? "mate" : "cp";

@@ -23,27 +23,23 @@
 ### =========================================================================
 
 CC   = clang
-SRC  = *.c pyrrhic/tbprobe.c
 LIBS = -lpthread -lm
-NN   = -DUSE_NNUE=0
 EXE  = Ethereal
 
-ifdef EVALFILE
-	NN       = -DUSE_NNUE=1
-	NNFLAGS += -DEVALFILE=\"$(EVALFILE)\"
-	SRC      = *.c nnue/*.c pyrrhic/tbprobe.c
-endif
+# Networks are always embedded. We start from random weights, without any training
+EVALFILE = weights/atomic-random.nnue
+NNFLAGS  = -DEVALFILE=\"$(EVALFILE)\"
 
-ifdef OWNER
-	NN       = -DUSE_NNUE=1
-	NNFLAGS += -DLICENSE_OWNER=\"$(OWNER)\"
-	SRC      = *.c nnue/*.c pyrrhic/tbprobe.c
-endif
+# The original evaluation, tuner, and Syzygy code is not valid for Atomic. Those files
+# are still in the repository, however they are not a part of the engine
+SRC  = attacks.c bitboards.c board.c cmdline.c datagen.c history.c masks.c move.c \
+       movegen.c movepicker.c process.c search.c thread.c timeman.c transposition.c \
+       uci.c windows.c zobrist.c nnue/accumulator.c nnue/nnue.c
 
 WFLAGS   = -std=gnu11 -Wall -Wextra -Wshadow
-RFLAGS   = -O3 $(WFLAGS) -DNDEBUG -flto $(NN) $(NNFLAGS) -static
-CFLAGS   = -O3 $(WFLAGS) -DNDEBUG -flto $(NN) $(NNFLAGS) -march=native
-TFLAGS   = -O3 $(WFLAGS) -DNDEBUG -flto $(NN) $(NNFLAGS) -march=native -fopenmp -DTUNE
+RFLAGS   = -O3 $(WFLAGS) -DNDEBUG -flto $(NNFLAGS) -static
+CFLAGS   = -O3 $(WFLAGS) -DNDEBUG -flto $(NNFLAGS) -march=native
+DFLAGS   = -O1 -g $(WFLAGS) $(NNFLAGS) -march=native
 PGOFLAGS = -fno-asynchronous-unwind-tables
 
 POPCNTFLAGS = -DUSE_POPCNT -mpopcnt
@@ -105,18 +101,27 @@ endif
 ### =========================================================================
 
 pgo:
-	rm -f *.gcda pyrrhic/*.gcda nnue/*.gcda *.profdata *.profraw
+	rm -f *.gcda nnue/*.gcda *.profdata *.profraw
 	$(CC) $(PGOGEN) $(CFLAGS) $(PGOFLAGS) $(SRC) $(LIBS) -o $(EXE)
 	./$(EXE) bench > /dev/null 2>&1
 	$(PGOMERGE)
 	$(CC) $(PGOUSE) $(CFLAGS) $(PGOFLAGS) $(SRC) $(LIBS) -o $(EXE)
-	rm -f *.gcda pyrrhic/*.gcda nnue/*.gcda *.profdata *.profraw
+	rm -f *.gcda nnue/*.gcda *.profdata *.profraw
 
 basic:
 	$(CC) $(CFLAGS) $(SRC) $(LIBS) -o $(EXE)
 
-tune:
-	$(CC) $(TFLAGS) $(SRC) $(LIBS) -o $(EXE)
+# Enables all of the assertions, used for testing
+debug:
+	$(CC) $(DFLAGS) $(SRC) $(LIBS) -o $(EXE)
+
+# Rules, SEE, and NNUE invariants; then a comparison to python-chess, if installed
+test:
+	$(CC) $(DFLAGS) -DUSE_POPCNT $(filter-out uci.c, $(SRC)) ../tests/atomic.c $(LIBS) -o atomic-test
+	./atomic-test 16
+	$(MAKE) basic EXE=atomic-perft
+	python ../tests/perft_atomic.py ./atomic-perft 1 20
+	rm -f atomic-test atomic-test.exe atomic-perft atomic-perft.exe
 
 ### =========================================================================
 ### Section 4. Release Build Targets [ make release OWNER= OS= EXE= EXT= ]

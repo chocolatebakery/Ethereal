@@ -30,14 +30,12 @@
 #include "attacks.h"
 #include "bitboards.h"
 #include "board.h"
-#include "evaluate.h"
-#include "pyrrhic/tbprobe.h"
 #include "history.h"
 #include "move.h"
 #include "movegen.h"
 #include "movepicker.h"
+#include "nnue/nnue.h"
 #include "search.h"
-#include "syzygy.h"
 #include "thread.h"
 #include "timeman.h"
 #include "transposition.h"
@@ -203,10 +201,6 @@ void getBestMove(Thread *threads, Board *board, Limits *limits, uint16_t *best, 
     ABORT_SIGNAL = 0; // Otherwise Threads will exit
     newSearchThreadPool(threads, board, limits, &tm);
 
-    // Allow Syzygy to refine the move list for optimal results
-    if (!limits->limitedByMoves && limits->multiPV == 1)
-        tablebasesProbeDTZ(board, limits);
-
     // Create a new thread for each of the helpers and reuse the current
     // thread for the main thread, which avoids some overhead and saves
     // us from having the current thread eating CPU time while waiting
@@ -264,6 +258,7 @@ void* iterativeDeepening(void *vthread) {
         // Check for termination by any of the possible limits
         if (   (limits->limitedBySelf  && tm_finished(thread, tm))
             || (limits->limitedByDepth && thread->depth >= limits->depthLimit)
+            || (limits->softNodeLimit  && thread->nodes >= limits->softNodeLimit)
             || (limits->limitedByTime  && elapsed_time(tm) >= limits->timeLimit))
             break;
     }
@@ -276,7 +271,7 @@ void aspirationWindow(Thread *thread) {
     PVariation pv;
     int depth  = thread->depth;
     int alpha  = -MATE, beta = MATE, delta = WindowSize;
-    int report = !thread->index && thread->limits->multiPV == 1;
+    int report = !thread->index && thread->limits->multiPV == 1 && !thread->limits->silent;
 
     // After a few depths use a previous result to form the window
     if (thread->depth >= WindowDepth) {
@@ -327,13 +322,12 @@ int search(Thread *thread, PVariation *pv, int alpha, int beta, int depth, bool 
     const int PvNode     = (alpha != beta - 1);
     const int RootNode   = (thread->height == 0);
 
-    unsigned tbresult;
     int hist = 0, cmhist = 0, fmhist = 0;
     int movesSeen = 0, quietsPlayed = 0, capturesPlayed = 0, played = 0;
-    int ttHit = 0, ttValue = 0, ttEval = VALUE_NONE, ttDepth = 0, tbBound, ttBound = 0;
+    int ttHit = 0, ttValue = 0, ttEval = VALUE_NONE, ttDepth = 0, ttBound = 0;
     int R, newDepth, rAlpha, rBeta, oldAlpha = alpha;
-    int inCheck, isQuiet, improving, extension, singular, skipQuiets = 0;
-    int eval, value, best = -MATE, syzygyMax = MATE, syzygyMin = -MATE, seeMargin[2];
+    int inCheck, blastThreat, isQuiet, improving, extension, singular, skipQuiets = 0;
+    int eval, value, best = -MATE, seeMargin[2];
     uint16_t move, ttMove = NONE_MOVE, bestMove = NONE_MOVE;
     uint16_t quietsTried[MAX_MOVES], capturesTried[MAX_MOVES];
     bool doFullSearch;
@@ -364,6 +358,9 @@ int search(Thread *thread, PVariation *pv, int alpha, int beta, int depth, bool 
     // the RootNode, since this would prevent us from having a best move
     if (!RootNode) {
 
+        // Our King was exploded by the previous move, which ends the game
+        if (boardKingExploded(board, board->turn)) return -MATE + thread->height;
+
         // Draw Detection. Check for the fifty move rule, repetition, or insufficient
         // material. Add variance to the draw score, to avoid blindness to 3-fold lines
         if (boardIsDrawn(board, thread->height)) return 1 - (thread->nodes & 2);
@@ -371,6 +368,14 @@ int search(Thread *thread, PVariation *pv, int alpha, int beta, int depth, bool 
         // Check to see if we have exceeded the maxiumum search draft
         if (thread->height >= MAX_PLY)
             return board->kingAttackers ? 0 : evaluateBoard(thread, board);
+
+        // Win on the spot if we can explode the enemy King. There is
+        // no need to look at any other moves, nor any need to go deeper
+        if ((move = kingExplosionMove(board)) != NONE_MOVE) {
+            pv->length = 1;
+            pv->line[0] = move;
+            return MATE - thread->height - 1;
+        }
 
         // Mate Distance Pruning. Check to see if this line is so
         // good, or so bad, that being mated in the ply, or  mating in
@@ -410,47 +415,18 @@ int search(Thread *thread, PVariation *pv, int alpha, int beta, int depth, bool 
             return alpha;
     }
 
-    // Step 5. Probe the Syzygy Tablebases. tablebasesProbeWDL() handles all of
-    // the conditions about the board, the existance of tables, the probe depth,
-    // as well as to not probe at the Root. The return is defined by the Pyrrhic API
-    if ((tbresult = tablebasesProbeWDL(board, depth, thread->height)) != TB_RESULT_FAILED) {
-
-        thread->tbhits++; // Increment tbhits counter for this thread
-
-        // Convert the WDL value to a score. We consider blessed losses
-        // and cursed wins to be a draw, and thus set value to zero.
-        value = tbresult == TB_LOSS ? -TBWIN + thread->height
-              : tbresult == TB_WIN  ?  TBWIN - thread->height : 0;
-
-        // Identify the bound based on WDL scores. For wins and losses the
-        // bound is not exact because we are dependent on the height, but
-        // for draws (and blessed / cursed) we know the tbresult to be exact
-        tbBound = tbresult == TB_LOSS ? BOUND_UPPER
-                : tbresult == TB_WIN  ? BOUND_LOWER : BOUND_EXACT;
-
-        // Check to see if the WDL value would cause a cutoff
-        if (    tbBound == BOUND_EXACT
-            || (tbBound == BOUND_LOWER && value >= beta)
-            || (tbBound == BOUND_UPPER && value <= alpha)) {
-
-            tt_store(board->hash, thread->height, NONE_MOVE, value, VALUE_NONE, depth, tbBound);
-            return value;
-        }
-
-        // Never score something worse than the known Syzygy value
-        if (PvNode && tbBound == BOUND_LOWER)
-            syzygyMin = value, alpha = MAX(alpha, value);
-
-        // Never score something better than the known Syzygy value
-        if (PvNode && tbBound == BOUND_UPPER)
-            syzygyMax = value;
-    }
+    // Step 5. Syzygy probing was removed, as the tables are not valid for Atomic
 
     // Step 6. Initialize flags and values used by pruning and search methods
     search_init_goto:
 
     // We can grab in check based on the already computed king attackers bitboard
     inCheck = !!board->kingAttackers;
+
+    // Our King may be exploded next move when a piece beside it is attacked. The
+    // static evaluation has no idea of this, even though we are not in check
+    blastThreat = !!(  board->threats & board->colours[board->turn]
+                     & kingAttacks(getlsb(board->pieces[KING] & board->colours[board->turn])));
 
     // Save a history of the static evaluations when not checked
     eval = ns->eval = inCheck ? VALUE_NONE
@@ -486,6 +462,7 @@ int search(Thread *thread, PVariation *pv, int alpha, int beta, int depth, bool 
     // dependent margin, then we assume the eval will hold above beta
     if (   !PvNode
         && !inCheck
+        && !blastThreat
         && !ns->excluded
         &&  depth <= BetaPruningDepth
         &&  eval - BetaMargin * MAX(0, (depth - improving)) >= beta)
@@ -652,7 +629,7 @@ int search(Thread *thread, PVariation *pv, int alpha, int beta, int depth, bool 
         // The UCI spec allows us to output information about the current move
         // that we are going to search. We only do this from the main thread,
         // and we wait a few seconds in order to avoid floiding the output
-        if (RootNode && !thread->index && elapsed_time(thread->tm) > CurrmoveTimerMS)
+        if (RootNode && !thread->index && !thread->limits->silent && elapsed_time(thread->tm) > CurrmoveTimerMS)
             uciReportCurrentMove(board, move, played + thread->multiPV, thread->depth);
 
         // Identify moves which are candidate singular moves
@@ -723,7 +700,9 @@ int search(Thread *thread, PVariation *pv, int alpha, int beta, int depth, bool 
 
                 const int lmrDepth = newDepth - R;
 
-                newDepth += value > best + 35;
+                // Never go deeper far beyond the nominal depth, as untrained
+                // Networks would otherwise trigger this again on every ply
+                newDepth += value > best + 35 && thread->height < 2 * thread->depth;
                 newDepth -= value < best + newDepth;
 
                 if (newDepth - 1 > lmrDepth)
@@ -791,11 +770,6 @@ int search(Thread *thread, PVariation *pv, int alpha, int beta, int depth, bool 
     // score based on how far or close the mate is to the root position
     if (played == 0) return inCheck ? -MATE + thread->height : 0;
 
-    // Step 22. When we found a Syzygy entry, don't report a value greater than
-    // the known bounds. For example, a non-zeroing move could be played, not be
-    // held in Syzygy, and then be scored better than the true lost value.
-    if (PvNode) best = MAX(syzygyMin, MIN(best, syzygyMax));
-
     // Step 23. Store results of search into the Transposition Table. We do not overwrite
     // the Root entry from the first line of play we examined. We also don't store into the
     // Transposition Table while attempting to veryify singularities
@@ -832,9 +806,19 @@ int qsearch(Thread *thread, PVariation *pv, int alpha, int beta) {
         || (tm_stop_early(thread) && !IS_PONDERING))
         longjmp(thread->jbuffer, 1);
 
+    // Our King was exploded by the previous move, which ends the game
+    if (boardKingExploded(board, board->turn)) return -MATE + thread->height;
+
     // Step 2. Draw Detection. Check for the fifty move rule, repetition, or insufficient
     // material. Add variance to the draw score, to avoid blindness to 3-fold lines
     if (boardIsDrawn(board, thread->height)) return 1 - (thread->nodes & 2);
+
+    // Win on the spot if we can explode the enemy King
+    if (thread->height < MAX_PLY && (move = kingExplosionMove(board)) != NONE_MOVE) {
+        pv->length = 1;
+        pv->line[0] = move;
+        return MATE - thread->height - 1;
+    }
 
     // Step 3. Max Draft Cutoff. If we are at the maximum search draft,
     // then end the search here with a static eval of the current board
@@ -878,15 +862,20 @@ int qsearch(Thread *thread, PVariation *pv, int alpha, int beta) {
     init_noisy_picker(&ns->mp, thread, NONE_MOVE, MAX(1, alpha - eval - QSSeeMargin));
     while ((move = select_next(&ns->mp, thread, 1)) != NONE_MOVE) {
 
-        // Worst case which assumes we lose our piece immediately
-        int pessimism = moveEstimatedValue(board, move)
-                      - SEEPieceValues[pieceType(board->squares[MoveFrom(move)])];
+        // Captures have an exact outcome. For the remaining promotions,
+        // use the worst case where we immediately lose our piece
+        int pessimism = moveIsCapture(board, move) ? moveCaptureGain(board, move)
+                      : -SEEPieceValues[PAWN];
 
         // Search the next ply if the move is legal
         if (!apply(thread, board, move)) continue;
 
-        // Short-circuit QS and assume a stand-pat matches the SEE
-        if (eval + pessimism > beta && abs(eval + pessimism) < MATE / 2) {
+        // Short-circuit QS and assume a stand-pat matches the SEE,
+        // unless our opponent is able to explode our King in return
+        if (    eval + pessimism > beta
+            &&  abs(eval + pessimism) < MATE / 2
+            && !boardKingExploded(board, board->turn)
+            &&  kingExplosionMove(board) == NONE_MOVE) {
             revert(thread, board, move);
             pv->length = 1;
             pv->line[0] = move;
@@ -928,95 +917,60 @@ int qsearch(Thread *thread, PVariation *pv, int alpha, int beta) {
 
 int staticExchangeEvaluation(Board *board, uint16_t move, int threshold) {
 
-    int from, to, type, colour, balance, nextVictim;
-    uint64_t bishops, rooks, occupied, attackers, myAttackers;
+    /// Captures explode the capturing piece, so there are no sequences of captures on a
+    /// square as there are in the original game. We only need to see one explosion: either
+    /// that of our own capture, or that of the best reply to a quiet move. The idea is from
+    /// MultiVariant-Stockfish and Atomic-Stockfish, with the addition of all move types
 
-    // Unpack move information
-    from  = MoveFrom(move);
-    to    = MoveTo(move);
-    type  = MoveType(move);
+    const int from = MoveFrom(move), to = MoveTo(move), type = MoveType(move);
 
-    // Next victim is moved piece or promotion type
-    nextVictim = type != PROMOTION_MOVE
-               ? pieceType(board->squares[from])
-               : MovePromoPiece(move);
+    // Our own explosion is all there is to a capture
+    if (moveIsCapture(board, move))
+        return moveCaptureGain(board, move) >= threshold;
 
-    // Balance is the value of the move minus threshold. Function
-    // call takes care for Enpass, Promotion and Castling moves.
-    balance = moveEstimatedValue(board, move) - threshold;
+    // Assume that Castling is always a safe move
+    if (type == CASTLE_MOVE)
+        return threshold <= 0;
 
-    // Best case still fails to beat the threshold
-    if (balance < 0) return 0;
-
-    // Worst case is losing the moved piece
-    balance -= SEEPieceValues[nextVictim];
-
-    // If the balance is positive even if losing the moved piece,
-    // the exchange is guaranteed to beat the threshold.
-    if (balance >= 0) return 1;
-
-    // Grab sliders for updating revealed attackers
-    bishops = board->pieces[BISHOP] | board->pieces[QUEEN];
-    rooks   = board->pieces[ROOK  ] | board->pieces[QUEEN];
+    // The opponent may ignore our piece, so we never gain more than a promotion
+    const int piece = type == PROMOTION_MOVE ? MovePromoPiece(move) : pieceType(board->squares[from]);
+    const int base  = type == PROMOTION_MOVE ? SEEPieceValues[piece] - SEEPieceValues[PAWN] : 0;
+    if (base < threshold) return 0;
 
     // Let occupied suppose that the move was actually made
-    occupied = (board->colours[WHITE] | board->colours[BLACK]);
-    occupied = (occupied ^ (1ull << from)) | (1ull << to);
-    if (type == ENPASS_MOVE) occupied ^= (1ull << board->epSquare);
+    const uint64_t kings    = board->pieces[KING];
+    const uint64_t us       = board->colours[ board->turn];
+    const uint64_t them     = board->colours[!board->turn];
+    const uint64_t occupied = ((us | them) ^ (1ull << from)) | (1ull << to);
 
-    // Get all pieces which attack the target square. And with occupied
-    // so that we do not let the same piece attack twice
-    attackers = allAttackersToSquare(board, occupied, to) & occupied;
+    // Everything that would explode alongside the piece which we've just moved
+    const uint64_t ring = kingAttacks(to) & occupied & ~board->pieces[PAWN];
 
-    // Now our opponents turn to recapture
-    colour = !board->turn;
+    // Our piece is immune while next to the enemy King
+    if (ring & them & kings) return 1;
 
-    while (1) {
+    // Find all of the pieces that are able to capture us
+    uint64_t attackers = allAttackersToSquare(board, occupied, to) & occupied & them & ~kings;
+    if (!attackers) return 1;
 
-        // If we have no more attackers left we lose
-        myAttackers = attackers & board->colours[colour];
-        if (myAttackers == 0ull) break;
+    // Anything next to our King is a target for a decisive explosion. A King can
+    // never be captured directly, as that would have been an illegal move anyway
+    if (piece != KING && (ring & us & kings)) return 0;
 
-        // Find our weakest piece to attack with
-        for (nextVictim = PAWN; nextVictim <= QUEEN; nextVictim++)
-            if (myAttackers & board->pieces[nextVictim])
-                break;
+    // Start with everything that explodes regardless of the attacker
+    int loss = SEEPieceValues[piece];
+    for (int pt = KNIGHT; pt <= QUEEN; pt++)
+        loss += SEEPieceValues[pt] * ( popcount(ring & us   & board->pieces[pt])
+                                     - popcount(ring & them & board->pieces[pt]));
 
-        // Remove this attacker from the occupied
-        occupied ^= (1ull << getlsb(myAttackers & board->pieces[nextVictim]));
+    // Attackers inside of the explosion are already part of the loss. Otherwise,
+    // our opponent also has to give up their least valuable attacker
+    if (!(attackers & ring))
+        for (int pt = PAWN; pt <= QUEEN; pt++)
+            if (attackers & board->pieces[pt])
+              { loss -= SEEPieceValues[pt]; break; }
 
-        // A diagonal move may reveal bishop or queen attackers
-        if (nextVictim == PAWN || nextVictim == BISHOP || nextVictim == QUEEN)
-            attackers |= bishopAttacks(to, occupied) & bishops;
-
-        // A vertical or horizontal move may reveal rook or queen attackers
-        if (nextVictim == ROOK || nextVictim == QUEEN)
-            attackers |=   rookAttacks(to, occupied) & rooks;
-
-        // Make sure we did not add any already used attacks
-        attackers &= occupied;
-
-        // Swap the turn
-        colour = !colour;
-
-        // Negamax the balance and add the value of the next victim
-        balance = -balance - 1 - SEEPieceValues[nextVictim];
-
-        // If the balance is non negative after giving away our piece then we win
-        if (balance >= 0) {
-
-            // As a slide speed up for move legality checking, if our last attacking
-            // piece is a king, and our opponent still has attackers, then we've
-            // lost as the move we followed would be illegal
-            if (nextVictim == KING && (attackers & board->colours[colour]))
-                colour = !colour;
-
-            break;
-        }
-    }
-
-    // Side to move after the loop loses
-    return board->turn != colour;
+    return base - MAX(0, loss) >= threshold;
 }
 
 int singularity(Thread *thread, uint16_t ttMove, int ttValue, int depth, int PvNode, int alpha, int beta, bool cutnode) {

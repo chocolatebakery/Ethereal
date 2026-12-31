@@ -43,10 +43,9 @@ int castleRookTo(int king, int rook);
 int apply(Thread *thread, Board *board, uint16_t move);
 void applyLegal(Thread *thread, Board *board, uint16_t move);
 void applyMove(Board *board, uint16_t move, Undo *undo);
-void applyNormalMove(Board *board, uint16_t move, Undo *undo);
-void applyCastleMove(Board *board, uint16_t move, Undo *undo);
-void applyEnpassMove(Board *board, uint16_t move, Undo *undo);
-void applyPromotionMove(Board *board, uint16_t move, Undo *undo);
+void applyNormalMove(Board *board, uint16_t move);
+void applyCastleMove(Board *board, uint16_t move);
+void applyPromotionMove(Board *board, uint16_t move);
 void applyNullMove(Board *board, Undo *undo);
 
 void revert(Thread *thread, Board *board, uint16_t move);
@@ -57,11 +56,13 @@ int legalMoveCount(Board * board);
 int moveExaminedByMultiPV(Thread *thread, uint16_t move);
 int moveIsInRootMoves(Thread *thread, uint16_t move);
 int moveIsTactical(Board *board, uint16_t move);
-int moveEstimatedValue(Board *board, uint16_t move);
+int moveIsCapture(Board *board, uint16_t move);
+int moveCaptureGain(Board *board, uint16_t move);
 int moveBestCaseValue(Board *board);
 int moveIsLegal(Board *board, uint16_t move);
 int moveIsPseudoLegal(Board *board, uint16_t move);
 int moveWasLegal(Board *board);
+uint16_t kingExplosionMove(Board *board);
 
 void printMove(uint16_t move, int chess960);
 void moveToString(uint16_t move, char *str, int chess960);

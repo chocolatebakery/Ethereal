@@ -25,25 +25,14 @@
 
 #define VERSION_ID "14.41"
 
-#ifndef LICENSE_OWNER
-    #define LICENSE_OWNER "Unlicensed"
-#endif
-
-#if USE_NNUE
-    #define ETHEREAL_VERSION VERSION_ID" (NNUE)"
-#elif defined(USE_PEXT)
-    #define ETHEREAL_VERSION VERSION_ID" (PEXT)"
-#elif defined(USE_POPCNT)
-    #define ETHEREAL_VERSION VERSION_ID" (POPCNT)"
-#else
-    #define ETHEREAL_VERSION VERSION_ID
-#endif
+#define ETHEREAL_VERSION VERSION_ID
 
 struct Limits {
     double start, time, inc, mtg, timeLimit;
     int limitedByNone, limitedByTime, limitedBySelf;
     int limitedByDepth, limitedByMoves, limitedByNodes;
     int multiPV, depthLimit; uint64_t nodeLimit;
+    uint64_t softNodeLimit; int silent; // Only used for datagen
     uint16_t searchMoves[MAX_MOVES], excludedMoves[MAX_MOVES];
 };
 
@@ -53,6 +42,7 @@ struct UCIGoStruct {
     Limits  limits;
 };
 
+void uciEval(Thread *threads, Board *board);
 void uciGo(UCIGoStruct *ucigo, pthread_t *pthread, Thread *threads, Board *board, int multiPV, char *str);
 void uciSetOption(char *str, Thread **threads, int *multiPV, int *chess960);
 void uciPosition(char *str, Board *board, int chess960);
